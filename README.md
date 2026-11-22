@@ -29,7 +29,7 @@ I am building this to understand, end to end, how the cryptography behind thresh
               └────┬─────┘        └────┬─────┘
                    └───────┬───────────┘
                            ▼
-              ordinary 64-byte signature
+              ordinary signature (BIP-340 or DER-encoded ECDSA)
                            ▼
               libsecp256k1 verifier → True
 ```
@@ -48,8 +48,8 @@ I am building this to understand, end to end, how the cryptography behind thresh
 | ✅ | **Nonce-reuse attack** on both schemes: the private key is recovered from two signatures that share a nonce, then used to forge a new signature | [`src/nonce_reuse.py`](src/nonce_reuse.py) |
 | ✅ | Additive secret sharing and passive **BeDOZa** arithmetic: local linear operations, Beaver-triple multiplication, masked inversion and lifting to curve points | [`src/bedoza.py`](src/bedoza.py) |
 | ✅ | **Two-party threshold Schnorr** (BIP-340 compatible): shared key, per-party nonces, parity handling on shares, partial signatures, plus a nonce-share reuse attack | [`src/threshold_schnorr.py`](src/threshold_schnorr.py) |
-| ⏳ | **Two-party threshold ECDSA** | next |
-| ⏳ | Fixed test vectors (incl. official BIP-340 vectors) and malformed-share tests | planned |
+| ✅ | **Two-party threshold ECDSA** (low-s, DER): masked inversion and Beaver multiplication, plus tests with corrupted or reused preprocessing and two key-recovery attacks | [`src/threshold_ecdsa.py`](src/threshold_ecdsa.py) |
+| ⏳ | Official BIP-340 test vectors and a single command that runs every test | next |
 | 💡 | Cost comparison: Schnorr vs ECDSA (rounds, triples, opened values, time) | stretch goal |
 
 ## Getting started
@@ -67,6 +67,7 @@ python src/ecdsa.py
 python src/nonce_reuse.py
 python src/bedoza.py
 python src/threshold_schnorr.py
+python src/threshold_ecdsa.py
 ```
 
 Each script runs its own test suite and ends with:
@@ -98,7 +99,7 @@ A reference ECDSA signer, reusing the helpers from `schnorr.py`:
 
 Its tests check that 50 signatures verify under libsecp256k1 with low `s`, that the "high-s" twin `(r, n − s)` is rejected, that a modified message, a modified `s` or a different key all fail, and that a structurally broken DER blob is refused outright.
 
-ECDSA is the hard case for threshold signing: the inverse `k⁻¹` and the product `k⁻¹·d` cannot be computed share by share, which is exactly what the MPC layer will have to solve.
+ECDSA is the hard case for threshold signing: the inverse `k⁻¹` and the product `k⁻¹·d` cannot be computed share by share, which is exactly what the MPC layer solves in `src/threshold_ecdsa.py`.
 
 ## What `src/nonce_reuse.py` shows
 
@@ -141,6 +142,30 @@ The tests go beyond "it verifies":
 - if one party reuses its nonce share, every signature still looks perfectly valid from the outside, yet the other party recovers that party's key share from two partial signatures (trying both parity cases), rebuilds the full key and forges a signature on its own;
 - with fresh nonce shares the same attack finds nothing.
 
+## What `src/threshold_ecdsa.py` does
+
+The hard case: a two-party ECDSA signature (with low `s` and strict DER) whose key never exists in one place, built from every tool in `src/bedoza.py`.
+
+- **Key setup (once):** the dealer shares `[d]` and the parties lift it to the full public key `P` (ECDSA has no even-y rule).
+- **Preprocessing (per signature):** the dealer hands out one package, a fresh non-zero mask and two fresh Beaver triples. The signer takes the package as an argument, so every use of it is explicit.
+- **Signing, in four rounds:**
+  1. each party picks its own nonce share, `R = k_A·G + k_B·G`, and `r = x(R) mod n`;
+  2. `[k⁻¹]` comes from a masked inversion: open `c = k·b`, then `[k⁻¹] = c⁻¹·[b]`;
+  3. `[w] = r·[d] + z` is computed locally, and `[s] = [k⁻¹]·[w]` with the second triple;
+  4. `s` is opened, normalised to low-`s` in public, and DER-encoded.
+
+Every value that gets opened (`ε, δ` twice, `c`, `s`) is hidden by fresh randomness, and `k` or `k⁻¹` are never opened, since a single known nonce gives the key away.
+
+Compared with threshold Schnorr, the curve work is the same, but a signature costs 4 rounds instead of 2, plus 2 triples and 1 mask from the dealer instead of nothing.
+
+The tests deliberately break the preprocessing and the nonces:
+
+- a corrupted triple in either multiplication makes the signature invalid;
+- a changed mask, or one triple reused for both multiplications, still gives a **valid** signature, showing that the verifier checks correctness but cannot see these leaks;
+- a mask reused across two signatures reveals `k₁/k₂`, which turns two public signatures into a linear equation for the key: the key is recovered and a forgery verifies;
+- if one party reuses its nonce share, the other party knows `k₁ − k₂` from its own shares alone and recovers the key from two public signatures;
+- with fresh nonce shares the same attack finds nothing.
+
 ## Project layout
 
 ```
@@ -150,7 +175,8 @@ threshold-wallet/
 │   ├── ecdsa.py          single-signer ECDSA reference (low-s, DER)
 │   ├── nonce_reuse.py    demo: key recovery from a reused nonce
 │   ├── bedoza.py         passive two-party BeDOZa arithmetic (dealer, Beaver, inversion, lifting)
-│   └── threshold_schnorr.py   two-party BIP-340 threshold signing and the nonce-share reuse attack
+│   ├── threshold_schnorr.py   two-party BIP-340 threshold signing and the nonce-share reuse attack
+│   └── threshold_ecdsa.py     two-party ECDSA threshold signing, preprocessing tests and key-recovery attacks
 ├── tests/                test suite (coming)
 ├── requirements.txt
 └── README.md
@@ -163,6 +189,7 @@ This prototype deliberately leaves out what a production threshold wallet needs:
 - **passive security only**: a device that deviates from the protocol is not detected;
 - **trusted dealer**: the setup party knows the key by construction (no distributed key generation);
 - **no nonce commitments**: each party picks its nonce freely, which is fine against a passive adversary but not against an active one running concurrent sessions, which is why MuSig2 and FROST add commitments or a second nonce;
+- **dealer-supplied preprocessing for ECDSA**: every signature consumes triples and a mask from the dealer, and a known or reused mask or triple leaks the key while all signatures still verify; real protocols generate this material with Paillier encryption or oblivious transfer instead;
 - **simulated parties**: both devices run in one Python process, with no real network in between;
 - **no side-channel protection** in the Python code;
 - **no handling of aborts** or of persistent nonce state across sessions;
@@ -177,4 +204,6 @@ This prototype deliberately leaves out what a production threshold wallet needs:
 - D. Beaver, *Efficient Multiparty Protocols Using Circuit Randomization*, CRYPTO 1991
 - [BIP-327: MuSig2 for BIP340-compatible Multi-Signatures](https://github.com/bitcoin/bips/blob/master/bip-0327.mediawiki)
 - C. Komlo, I. Goldberg, *FROST: Flexible Round-Optimized Schnorr Threshold Signatures* ([ePrint 2020/852](https://eprint.iacr.org/2020/852)), standardised as [RFC 9591](https://www.rfc-editor.org/rfc/rfc9591)
+- Y. Lindell, *Fast Secure Two-Party ECDSA Signing* ([ePrint 2017/552](https://eprint.iacr.org/2017/552))
+- R. Gennaro, S. Goldfeder, *Fast Multiparty Threshold ECDSA with Fast Trustless Setup* ([ePrint 2019/114](https://eprint.iacr.org/2019/114))
 - [libsecp256k1](https://github.com/bitcoin-core/secp256k1) and its Python binding [coincurve](https://github.com/ofek/coincurve)
