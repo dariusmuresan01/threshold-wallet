@@ -17,8 +17,8 @@ def bytes_to_int(b: bytes) -> int:
     return int.from_bytes(b, "big")
 
 # Tagged hash from BIP-340: SHA256(SHA256(tag) || SHA256(tag) || data)
-# The tag separates domains: hashes for different purposes never collide.
-# With tag "BIP0340/challenge" it gives the challenge e of the signature.
+# The tag separates domains: hashes for different purposes never collide
+# With tag "BIP0340/challenge" it gives the challenge e of the signature
 def tagged_hash(tag: str, data: bytes) -> bytes:
     tag_hash = hashlib.sha256(tag.encode()).digest()
     result = hashlib.sha256(tag_hash + tag_hash + data).digest()
@@ -29,20 +29,26 @@ def tagged_hash(tag: str, data: bytes) -> bytes:
 def has_even_y(P: PublicKey) -> bool:
     return P.format(compressed=True)[0] == 0x02
 
-# x(P) from BIP-340: only the x coordinate, 32 bytes (the x-only key).
+# x(P) from BIP-340: only the x coordinate, 32 bytes (the x-only key)
 def x_only(P: PublicKey) -> bytes:
     return P.format(compressed=True)[1:]
 
-# k·G: the point for scalar k (the library does the curve math).
+# k·G: the point for scalar k (the library does the curve math)
 def point_from_scalar(k: int) -> PublicKey:
     return PublicKey.from_secret(int_to_bytes32(k))
 
-# BIP-340 Schnorr signature of msg with private key d (reference version).
-def schnorr_sign(d: int, msg: bytes) -> bytes:
+# BIP-340 Schnorr signature of msg with private key d (reference version)
+# The nonce is derived as in BIP-340 from d, the message and aux_rand (random if not given)
+def schnorr_sign(d: int, msg: bytes, aux_rand: bytes | None = None) -> bytes:
+    if aux_rand is None:
+        aux_rand = secrets.token_bytes(32)
     P = point_from_scalar(d)
     if not has_even_y(P):
         d = N - d
-    k = secrets.randbelow(N - 1) + 1
+    t = int_to_bytes32(d ^ bytes_to_int(tagged_hash("BIP0340/aux", aux_rand)))
+    k = bytes_to_int(tagged_hash("BIP0340/nonce", t + x_only(P) + msg)) % N
+    if k == 0:
+        raise ValueError("derived nonce is zero")
     R = point_from_scalar(k)
     if not has_even_y(R):
         k = N - k
@@ -98,4 +104,12 @@ if __name__ == "__main__":
     assert sig1 != sig2
     assert PublicKeyXOnly(xP).verify(sig1, msg)
     assert PublicKeyXOnly(xP).verify(sig2, msg)
+    msg = secrets.token_bytes(32)
+    aux1 = bytes(32)
+    assert schnorr_sign(d, msg, aux1) == schnorr_sign(d, msg, aux1)
+    aux2 = secrets.token_bytes(32)
+    assert schnorr_sign(d, msg, aux1) != schnorr_sign(d, msg, aux2)
+    assert PublicKeyXOnly(xP).verify(schnorr_sign(d, msg, aux1), msg)
+    assert PublicKeyXOnly(xP).verify(schnorr_sign(d, msg, aux2), msg)
+    print("Deterministic BIP-340 nonce: same aux gives the same signature, a new aux a new one")
     print("All tests have passed!")
