@@ -14,8 +14,6 @@ A Bitcoin wallet is, at its core, one secret number: the private key. Keep a sin
 
 Threshold signing offers a better trade-off. The key is split into shares, x = x₁ + x₂ (mod n), and each device holds one share. A single share looks like a uniformly random number and reveals nothing about the key. To sign, the devices run a short multi-party computation (MPC) protocol whose output is a perfectly normal signature, indistinguishable from one made by a regular wallet.
 
-I am building this to understand, end to end, how the cryptography behind threshold custody actually works.
-
 ## How it works
 
 ```
@@ -38,21 +36,17 @@ I am building this to understand, end to end, how the cryptography behind thresh
 - **ECDSA** is not linear: s = k⁻¹·(H(m) + r·x) needs an inversion and a product of two secrets. That is where real MPC comes in: arithmetic secret sharing in the style of **BeDOZa**, with Beaver triples for multiplication and masking for inversion.
 - A **trusted dealer** provides the initial shares and the correlated randomness. Security is **passive** (semi-honest): both devices follow the protocol but may try to learn more than they should.
 
-## Status
+## Contents
 
-| | Component | |
-|---|---|---|
-| ✅ | Project setup (Python 3.12, `coincurve` / libsecp256k1) | |
-| ✅ | Single-signer **Schnorr (BIP-340)**, implemented by hand, with the deterministic nonce derivation from the standard, accepted by the libsecp256k1 verifier | [`src/schnorr.py`](src/schnorr.py) |
-| ✅ | Single-signer **ECDSA** with low-s normalisation and strict DER encoding/decoding (BIP-66), accepted by the libsecp256k1 verifier | [`src/ecdsa.py`](src/ecdsa.py) |
-| ✅ | **Nonce-reuse attack** on both schemes: the private key is recovered from two signatures that share a nonce, then used to forge a new signature | [`src/nonce_reuse.py`](src/nonce_reuse.py) |
-| ✅ | Additive secret sharing and passive **BeDOZa** arithmetic: local linear operations, Beaver-triple multiplication, masked inversion and lifting to curve points | [`src/bedoza.py`](src/bedoza.py) |
-| ✅ | **Two-party threshold Schnorr** (BIP-340 compatible): shared key, per-party nonces, parity handling on shares, partial signatures, plus a nonce-share reuse attack | [`src/threshold_schnorr.py`](src/threshold_schnorr.py) |
-| ✅ | **Two-party threshold ECDSA** (low-s, DER): masked inversion and Beaver multiplication, plus tests with corrupted or reused preprocessing and two key-recovery attacks | [`src/threshold_ecdsa.py`](src/threshold_ecdsa.py) |
-| ✅ | Official **BIP-340 test vectors**: all 8 signing vectors reproduced byte for byte and all 19 verification results matched | [`tests/test_bip340_vectors.py`](tests/test_bip340_vectors.py) |
-| ✅ | **One command** that runs every test and reports a single pass/fail exit code | [`tests/run_all.py`](tests/run_all.py) |
-| ⏳ | A full write-up of the constructions, the correctness arguments and the attacks | next |
-| 💡 | Cost comparison: Schnorr vs ECDSA (rounds, triples, opened values, time) | stretch goal |
+- [**Schnorr (BIP-340)**](#what-srcschnorrpy-does) for a single signer, written by hand
+- [**ECDSA**](#what-srcecdsapy-does) for a single signer, with low-s and strict DER encoding
+- [**The nonce-reuse attack**](#what-srcnonce_reusepy-shows) on both schemes, from two signatures to the private key
+- [**BeDOZa arithmetic**](#what-srcbedozapy-does) for two parties: secret sharing, Beaver multiplication, masked inversion and lifting
+- [**Two-party threshold Schnorr**](#what-srcthreshold_schnorrpy-does), plus the attack when a party reuses its nonce share
+- [**Two-party threshold ECDSA**](#what-srcthreshold_ecdsapy-does), plus the attacks on reused preprocessing and nonce shares
+- [**Tests**](#tests): the official BIP-340 test vectors and one command that runs everything
+
+Every signature the project produces is checked by the standard libsecp256k1 verifier.
 
 ## Getting started
 

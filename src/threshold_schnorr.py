@@ -1,22 +1,37 @@
-# Two-party threshold BIP-340 Schnorr on top of passive BeDOZa (simulation)
+# Two-party threshold BIP-340 Schnorr on top of passive BeDOZa, both parties simulated in one process
 
 import secrets
 
-from coincurve import PublicKeyXOnly, PublicKey
+from coincurve import PublicKey, PublicKeyXOnly
 
 from schnorr import (
-    N, int_to_bytes32, bytes_to_int, tagged_hash, x_only, has_even_y, point_from_scalar, schnorr_sign
+    N,
+    int_to_bytes32,
+    bytes_to_int,
+    tagged_hash,
+    has_even_y,
+    x_only,
+    point_from_scalar,
+    schnorr_sign,
 )
-
 from bedoza import (
-    Shared, open_shared, add, mul_const, lift, random_nonzero_shared, share
+    Shared,
+    share,
+    open_shared,
+    add,
+    mul_const,
+    random_nonzero_shared,
+    lift,
 )
 
-# Negate a shared value: each party replaces its share by N − share
+
+# −[x]: each party replaces its share with N − share, done as a multiplication by N − 1
 def negate(x: Shared) -> Shared:
     return mul_const(x, N - 1)
 
-# Key setup (run once): the dealer shares a random key d, the parties lift it to P and both negate their shares if P has odd y (BIP-340)
+
+# Key setup, run once: the dealer shares a random key d and the parties lift it to P
+# If P has odd y, both parties negate their shares, so the key follows the even-y rule of BIP-340
 def keygen() -> tuple[Shared, bytes]:
     sd = random_nonzero_shared()
     P = lift(sd)
@@ -24,7 +39,9 @@ def keygen() -> tuple[Shared, bytes]:
         sd = negate(sd)
     return sd, x_only(P)
 
-# Round 1 (every signature): each party picks its own nonce share, the parties lift to R and both negate if R has odd y
+
+# Round 1, for every signature: each party picks its own nonce share and the parties lift them to R
+# If R has odd y, both parties negate their nonce shares
 def nonce_round() -> tuple[Shared, bytes]:
     k_a = secrets.randbelow(N - 1) + 1
     k_b = secrets.randbelow(N - 1) + 1
@@ -34,11 +51,13 @@ def nonce_round() -> tuple[Shared, bytes]:
         sk = negate(sk)
     return sk, x_only(R)
 
-# BIP-340 challenge e = H(x(R) ‖ x(P) ‖ m) mod N, computed by each party from public values
-def challenge(x_R: bytes, x_P: bytes, msg: bytes) -> int:
-    return bytes_to_int(tagged_hash("BIP0340/challenge", (x_R + x_P + msg))) % N
 
-# Sign msg with the shared key: round 1 gives R, round 2 opens s = k + e*d
+# The BIP-340 challenge e = H(x(R) ‖ x(P) ‖ m) mod N, which each party computes alone from public values
+def challenge(x_R: bytes, x_P: bytes, msg: bytes) -> int:
+    return bytes_to_int(tagged_hash("BIP0340/challenge", x_R + x_P + msg)) % N
+
+
+# Signs msg with the shared key: round 1 gives R, round 2 opens s = k + e·d
 def threshold_sign(sd: Shared, x_P: bytes, msg: bytes) -> bytes:
     sk, x_R = nonce_round()
     e = challenge(x_R, x_P, msg)
@@ -46,7 +65,9 @@ def threshold_sign(sd: Shared, x_P: bytes, msg: bytes) -> bytes:
     s = open_shared(ss)
     return x_R + int_to_bytes32(s)
 
-# (BAD, demo only) A reuses its nonce share k_a; returns the signature and A’s partial response s_A, which B receives
+
+# Demo only: like threshold_sign, but A reuses its nonce share k_a
+# Returns the signature and A's partial answer s_A, which B receives during the protocol
 def bad_threshold_sign(sd: Shared, x_P: bytes, msg: bytes, k_a: int) -> tuple[bytes, int]:
     k_b = secrets.randbelow(N - 1) + 1
     sk = (k_a, k_b)
@@ -60,8 +81,14 @@ def bad_threshold_sign(sd: Shared, x_P: bytes, msg: bytes, k_a: int) -> tuple[by
     sig = x_R + int_to_bytes32(s)
     return sig, ss[0]
 
-# Attack by B: recover A’s key share from two signatures where A reused its nonce share (tries both parity cases, checks against P_A)
-def recover_share(sig1: bytes, msg1: bytes, s_a1: int, sig2: bytes, msg2: bytes, s_a2: int, x_P: bytes, P_A: PublicKey) -> int:
+
+# Attack by B: A's key share from two signatures in which A reused its nonce share
+# Tries both parity cases, (s_A1 − s_A2) / (e1 − e2) and (s_A1 + s_A2) / (e1 + e2), and checks each against P_A
+def recover_share(
+    sig1: bytes, msg1: bytes, s_a1: int,
+    sig2: bytes, msg2: bytes, s_a2: int,
+    x_P: bytes, P_A: PublicKey,
+) -> int:
     e1 = challenge(sig1[:32], x_P, msg1)
     e2 = challenge(sig2[:32], x_P, msg2)
     cand_same = (pow((e1 - e2) % N, -1, N) * (s_a1 - s_a2)) % N
@@ -71,11 +98,15 @@ def recover_share(sig1: bytes, msg1: bytes, s_a1: int, sig2: bytes, msg2: bytes,
             return cand
     raise ValueError("signatures do not come from a reused nonce share")
 
+
 if __name__ == "__main__":
+    # Negating the shares negates the shared value
     x = secrets.randbelow(N - 1)
     sx = share(x)
     assert open_shared(negate(sx)) == (N - x) % N
     print("Negate function works!")
+
+    # 50 runs: the shared key has an even-y point whose x is the public key
     for _ in range(50):
         sd, x_P = keygen()
         d = open_shared(sd)
@@ -83,6 +114,8 @@ if __name__ == "__main__":
         assert has_even_y(Q)
         assert x_only(Q) == x_P
     print("Keygen function works!")
+
+    # 50 runs: the shared nonce has an even-y point R, and every round gives a new one
     for _ in range(50):
         sk, x_R = nonce_round()
         k = open_shared(sk)
@@ -91,6 +124,8 @@ if __name__ == "__main__":
         assert x_only(Q) == x_R
     assert nonce_round() != nonce_round()
     print("Nonce Round function works!")
+
+    # 50 runs: every threshold signature has 64 bytes, verifies, and fails on another message
     for _ in range(50):
         sd, x_P = keygen()
         msg = secrets.token_bytes(32)
@@ -99,6 +134,8 @@ if __name__ == "__main__":
         assert PublicKeyXOnly(x_P).verify(sig, msg)
         assert not PublicKeyXOnly(x_P).verify(sig, message=secrets.token_bytes(32))
     print("Threshold sign function works!")
+
+    # 50 runs: the threshold key works with the single-signer code, and a corrupted s (s + 1) is rejected
     for _ in range(50):
         sd, x_P = keygen()
         msg = secrets.token_bytes(32)
@@ -109,13 +146,17 @@ if __name__ == "__main__":
         bad_sig = sig[:32] + int_to_bytes32((s + 1) % N)
         assert not PublicKeyXOnly(x_P).verify(bad_sig, msg)
     print("A corrupted partial share makes the signature invalid")
+
+    # A reused nonce share still gives valid signatures, so nobody outside can see the problem
     k_a = secrets.randbelow(N - 1) + 1
     sd, x_P = keygen()
     for _ in range(50):
         msg = secrets.token_bytes(32)
-        sig, s_a = bad_threshold_sign(sd, x_P, msg, k_a)
+        sig, _ = bad_threshold_sign(sd, x_P, msg, k_a)
         assert PublicKeyXOnly(x_P).verify(sig, msg)
     print("A reused nonce share still gives valid signatures: invisible from outside")
+
+    # 50 runs: from two such signatures B recovers A's share, rebuilds the key and forges a signature alone
     sd, x_P = keygen()
     k_a = secrets.randbelow(N - 1) + 1
     P_A = point_from_scalar(sd[0])  # A published this point at key setup, so B knows it
@@ -131,6 +172,8 @@ if __name__ == "__main__":
         forged = schnorr_sign(d, msg3)
         assert PublicKeyXOnly(x_P).verify(forged, msg3)
     print("B recovered A's share and the full key from a reused nonce share")
+
+    # With fresh nonce shares the same attack finds nothing
     msg1 = secrets.token_bytes(32)
     msg2 = secrets.token_bytes(32)
     sig1, s_a1 = bad_threshold_sign(sd, x_P, msg1, secrets.randbelow(N - 1) + 1)
@@ -140,4 +183,5 @@ if __name__ == "__main__":
         assert False, "different nonce shares must not reveal A's share"
     except ValueError:
         print("Fresh nonce shares: the attack finds nothing")
+
     print("All tests have passed!")
