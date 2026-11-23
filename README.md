@@ -43,13 +43,15 @@ I am building this to understand, end to end, how the cryptography behind thresh
 | | Component | |
 |---|---|---|
 | ✅ | Project setup (Python 3.12, `coincurve` / libsecp256k1) | |
-| ✅ | Single-signer **Schnorr (BIP-340)**, implemented by hand and accepted by the libsecp256k1 verifier | [`src/schnorr.py`](src/schnorr.py) |
+| ✅ | Single-signer **Schnorr (BIP-340)**, implemented by hand, with the deterministic nonce derivation from the standard, accepted by the libsecp256k1 verifier | [`src/schnorr.py`](src/schnorr.py) |
 | ✅ | Single-signer **ECDSA** with low-s normalisation and strict DER encoding/decoding (BIP-66), accepted by the libsecp256k1 verifier | [`src/ecdsa.py`](src/ecdsa.py) |
 | ✅ | **Nonce-reuse attack** on both schemes: the private key is recovered from two signatures that share a nonce, then used to forge a new signature | [`src/nonce_reuse.py`](src/nonce_reuse.py) |
 | ✅ | Additive secret sharing and passive **BeDOZa** arithmetic: local linear operations, Beaver-triple multiplication, masked inversion and lifting to curve points | [`src/bedoza.py`](src/bedoza.py) |
 | ✅ | **Two-party threshold Schnorr** (BIP-340 compatible): shared key, per-party nonces, parity handling on shares, partial signatures, plus a nonce-share reuse attack | [`src/threshold_schnorr.py`](src/threshold_schnorr.py) |
 | ✅ | **Two-party threshold ECDSA** (low-s, DER): masked inversion and Beaver multiplication, plus tests with corrupted or reused preprocessing and two key-recovery attacks | [`src/threshold_ecdsa.py`](src/threshold_ecdsa.py) |
-| ⏳ | Official BIP-340 test vectors and a single command that runs every test | next |
+| ✅ | Official **BIP-340 test vectors**: all 8 signing vectors reproduced byte for byte and all 19 verification results matched | [`tests/test_bip340_vectors.py`](tests/test_bip340_vectors.py) |
+| ✅ | **One command** that runs every test and reports a single pass/fail exit code | [`tests/run_all.py`](tests/run_all.py) |
+| ⏳ | A full write-up of the constructions, the correctness arguments and the attacks | next |
 | 💡 | Cost comparison: Schnorr vs ECDSA (rounds, triples, opened values, time) | stretch goal |
 
 ## Getting started
@@ -62,19 +64,24 @@ cd threshold-wallet
 python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-python src/schnorr.py
-python src/ecdsa.py
-python src/nonce_reuse.py
-python src/bedoza.py
-python src/threshold_schnorr.py
-python src/threshold_ecdsa.py
+python tests/run_all.py
 ```
 
-Each script runs its own test suite and ends with:
+This runs every test file in the project, one after another, and ends with a summary:
 
 ```
-All tests have passed!
+------------------------------
+  OK    src/schnorr.py
+  OK    src/ecdsa.py
+  OK    src/nonce_reuse.py
+  OK    src/bedoza.py
+  OK    src/threshold_schnorr.py
+  OK    src/threshold_ecdsa.py
+  OK    tests/test_bip340_vectors.py
+7/7 passed
 ```
+
+Every file can also be run on its own (for example `python src/threshold_ecdsa.py`); each one runs its own checks and ends with `All tests have passed!`.
 
 ## What `src/schnorr.py` does
 
@@ -83,9 +90,12 @@ A reference BIP-340 signer written from first principles, using libsecp256k1 onl
 - conversions between scalars and 32-byte big-endian encodings;
 - the BIP-340 tagged hash, `SHA256(SHA256(tag) || SHA256(tag) || data)`;
 - x-only keys and the even-y rule (negating d or k when the point has odd y);
+- the nonce derivation from the standard: `t = bytes(d) XOR H_aux(aux_rand)`, `k = H_nonce(t || x(P) || m) mod n`, with 32 fresh random bytes as `aux_rand` unless the caller passes them in;
 - signing: `e = H_challenge(x(R) || x(P) || m)`, `s = k + e·d mod n`, signature `x(R) || s`.
 
-Its built-in tests check that 50 signatures with fresh random keys all verify, that flipping a single bit in the message, in r or in s makes verification fail, that a signature does not verify under someone else's key, and that signing the same message twice gives two different valid signatures.
+Its built-in tests check that 50 signatures with fresh random keys all verify, that flipping a single bit in the message, in r or in s makes verification fail, that a signature does not verify under someone else's key, that signing the same message twice gives two different valid signatures, and that a fixed `aux_rand` gives exactly the same signature every time while a different one gives a different signature.
+
+Because the nonce follows the standard exactly, this signer reproduces the official BIP-340 test vectors byte for byte (see [Tests](#tests)). The deterministic derivation is only for the single-signer case: in the threshold protocols nobody holds the whole key, so each party draws its nonce share at random.
 
 This single-signer version is the baseline the threshold protocol will be checked against.
 
@@ -166,6 +176,18 @@ The tests deliberately break the preprocessing and the nonces:
 - if one party reuses its nonce share, the other party knows `k₁ − k₂` from its own shares alone and recovers the key from two public signatures;
 - with fresh nonce shares the same attack finds nothing.
 
+## Tests
+
+Every source file ends with its own checks, and two extra files live in `tests/`:
+
+- **`test_bip340_vectors.py`** runs the official [BIP-340 test vectors](https://github.com/bitcoin/bips/blob/master/bip-0340/test-vectors.csv) (a copy is in `tests/bip340-test-vectors.csv`):
+  - for the 8 vectors that come with a private key, the signer has to reproduce the public key and the **exact** 64-byte signature from the file. A signature that merely verifies is not enough, because any random nonce gives a valid but different signature;
+  - for all 19 vectors, the verifier has to accept or reject exactly as the file says. The rejected cases cover a public key that is not on the curve or exceeds the field size, an odd-y `R`, a point at infinity, `r = p`, `s = n`, a negated message and a negated `s`. For the two invalid public keys, libsecp256k1 refuses to even parse the key, and the test counts that as a rejection;
+  - vector 3 is the only signing vector whose public key has an odd y coordinate, so it is the one that catches a nonce derived from the key *before* the even-y negation. Vectors 15–18 use messages of 0, 1, 17 and 100 bytes.
+- **`run_all.py`** runs every test file in a separate process with the same Python interpreter, from any working directory, prints a summary and exits with `0` only if all of them pass (`1` otherwise), so the whole suite works as a single check, for example in CI.
+
+What is covered, in short: correctness on fresh random keys and messages (50 runs per check), negative tests (modified messages, signatures, keys and DER), known-answer tests (the BIP-340 vectors and hand-computed values), corrupted shares and preprocessing in both threshold schemes, and every attack in the project, each with a forged signature that the verifier accepts.
+
 ## Project layout
 
 ```
@@ -177,7 +199,10 @@ threshold-wallet/
 │   ├── bedoza.py         passive two-party BeDOZa arithmetic (dealer, Beaver, inversion, lifting)
 │   ├── threshold_schnorr.py   two-party BIP-340 threshold signing and the nonce-share reuse attack
 │   └── threshold_ecdsa.py     two-party ECDSA threshold signing, preprocessing tests and key-recovery attacks
-├── tests/                test suite (coming)
+├── tests/
+│   ├── bip340-test-vectors.csv   official BIP-340 test vectors
+│   ├── test_bip340_vectors.py    signer and verifier against the vectors
+│   └── run_all.py                runs every test file, single exit code
 ├── requirements.txt
 └── README.md
 ```
@@ -197,7 +222,7 @@ This prototype deliberately leaves out what a production threshold wallet needs:
 
 ## References
 
-- [BIP-340: Schnorr Signatures for secp256k1](https://github.com/bitcoin/bips/blob/master/bip-0340.mediawiki)
+- [BIP-340: Schnorr Signatures for secp256k1](https://github.com/bitcoin/bips/blob/master/bip-0340.mediawiki) and its [test vectors](https://github.com/bitcoin/bips/blob/master/bip-0340/test-vectors.csv)
 - [BIP-66: Strict DER signatures](https://github.com/bitcoin/bips/blob/master/bip-0066.mediawiki)
 - A. Dalskov, C. Orlandi, M. Keller, K. Shrishak, H. Shulman, *Securing DNSSEC Keys via Threshold ECDSA from Generic MPC* ([ePrint 2019/889](https://eprint.iacr.org/2019/889))
 - R. Bendlin, I. Damgård, C. Orlandi, S. Zakarias, *Semi-Homomorphic Encryption and Multiparty Computation* ([ePrint 2010/514](https://eprint.iacr.org/2010/514))
