@@ -12,14 +12,14 @@ Two devices each hold a share of the signing key and jointly produce an ordinary
 
 A Bitcoin wallet is, at its core, one secret number: the private key. Keep a single copy and you have a single point of failure: lose it and the funds are gone, leak it and they are stolen. Keep several copies and every copy becomes another target.
 
-Threshold signing offers a better trade-off. The key is split into shares, x = x₁ + x₂ (mod n), and each device holds one share. A single share looks like a uniformly random number and reveals nothing about the key. To sign, the devices run a short multi-party computation (MPC) protocol whose output is a perfectly normal signature, indistinguishable from one made by a regular wallet.
+Threshold signing offers a better trade-off. The key is split into shares, d = d_A + d_B (mod n), and each device holds one share. A single share looks like a uniformly random number and reveals nothing about the key. To sign, the devices run a short multi-party computation (MPC) protocol whose output is a perfectly normal signature, indistinguishable from one made by a regular wallet.
 
 ## How it works
 
 ```
-              trusted dealer (setup only)
-              splits the key and the randomness
-                 x₁, k₁, …          x₂, k₂, …
+              trusted dealer
+              key shares, plus masks and triples for ECDSA
+                  d_A, …             d_B, …
                     │                  │
                     ▼                  ▼
               ┌──────────┐  MPC   ┌──────────┐
@@ -32,8 +32,8 @@ Threshold signing offers a better trade-off. The key is split into shares, x = x
               libsecp256k1 verifier → True
 ```
 
-- **Schnorr (BIP-340)** is linear: s = k + e·d. Each device computes sᵢ = kᵢ + e·dᵢ on its own shares, the nonce point is assembled from public pieces (R = k₁·G + k₂·G), and the shares of s simply add up. The only subtleties are BIP-340's x-only keys and even-y rule, which have to be enforced on shares.
-- **ECDSA** is not linear: s = k⁻¹·(H(m) + r·x) needs an inversion and a product of two secrets. That is where real MPC comes in: arithmetic secret sharing in the style of **BeDOZa**, with Beaver triples for multiplication and masking for inversion.
+- **Schnorr (BIP-340)** is linear: s = k + e·d. Each device computes sᵢ = kᵢ + e·dᵢ on its own shares, the nonce point is assembled from public pieces (R = k_A·G + k_B·G), and the shares of s simply add up. The only subtleties are BIP-340's x-only keys and even-y rule, which have to be enforced on shares.
+- **ECDSA** is not linear: s = k⁻¹·(z + r·d), with z the hash of the message, needs an inversion and a product of two secrets. That is where real MPC comes in: arithmetic secret sharing in the style of **BeDOZa**, with Beaver triples for multiplication and masking for inversion.
 - A **trusted dealer** provides the initial shares and the correlated randomness. Security is **passive** (semi-honest): both devices follow the protocol but may try to learn more than they should.
 
 ## Contents
@@ -45,6 +45,7 @@ Threshold signing offers a better trade-off. The key is split into shares, x = x
 - [**Two-party threshold Schnorr**](#what-srcthreshold_schnorrpy-does), plus the attack when a party reuses its nonce share
 - [**Two-party threshold ECDSA**](#what-srcthreshold_ecdsapy-does), plus the attacks on reused preprocessing and nonce shares
 - [**Tests**](#tests): the official BIP-340 test vectors and one command that runs everything
+- [**Write-up**](docs/report.pdf): the protocols, the security analysis and the attacks in detail
 
 Every signature the project produces is checked by the standard libsecp256k1 verifier.
 
@@ -91,15 +92,15 @@ Its built-in tests check that 50 signatures with fresh random keys all verify, t
 
 Because the nonce follows the standard exactly, this signer reproduces the official BIP-340 test vectors byte for byte (see [Tests](#tests)). The deterministic derivation is only for the single-signer case: in the threshold protocols nobody holds the whole key, so each party draws its nonce share at random.
 
-This single-signer version is the baseline the threshold protocol will be checked against.
+This single-signer version is the baseline the threshold protocols are checked against.
 
 ## What `src/ecdsa.py` does
 
 A reference ECDSA signer, reusing the helpers from `schnorr.py`:
 
 - signing: `r = x(k·G) mod n`, `s = k⁻¹·(z + r·d) mod n`, retrying on the (astronomically unlikely) zero cases;
-- **low-s** normalisation (`s ≤ n/2`), which libsecp256k1 enforces to rule out malleable signatures;
-- strict **DER** encoding and decoding of `(r, s)`, as required by BIP-66.
+- **low-s** normalization (`s ≤ n/2`), which libsecp256k1 enforces to rule out malleable signatures;
+- strict **DER** encoding and decoding of `(r, s)`, the format Bitcoin requires for ECDSA signatures.
 
 Its tests check that 50 signatures verify under libsecp256k1 with low `s`, that the "high-s" twin `(r, n − s)` is rejected, that a modified message, a modified `s` or a different key all fail, and that a structurally broken DER blob is refused outright.
 
@@ -110,7 +111,7 @@ ECDSA is the hard case for threshold signing: the inverse `k⁻¹` and the produ
 Why a signature nonce must never repeat. Deliberately vulnerable signers (`bad_schnorr_sign`, `bad_ecdsa_sign`, kept separate from the reference signers on purpose) sign two different messages with the same nonce. Each signature verifies on its own, yet together they give the key away:
 
 - **Schnorr:** `d = (s₁ − s₂) · (e₁ − e₂)⁻¹ mod n`
-- **ECDSA:** `k = (z₁ − z₂) · (s₁ − s₂)⁻¹`, then `d = (s₁·k − z₁) · r⁻¹`; because of low-s normalisation the sign of each `s` is unknown, so two candidates are tried and checked against the public key.
+- **ECDSA:** `k = (z₁ − z₂) · (s₁ − s₂)⁻¹`, then `d = (s₁·k − z₁) · r⁻¹`; because of low-s normalization the sign of each `s` is unknown, so two candidates are tried and checked against the public key.
 
 In 50 out of 50 runs per scheme the key is recovered and used to forge a signature on a new message that libsecp256k1 accepts. Signatures made with fresh nonces are rejected by the attack.
 
@@ -124,7 +125,7 @@ The MPC layer the threshold protocols are built on: two-party arithmetic on secr
 - **Local operations:** addition, subtraction, multiplication by a public constant and adding a public constant (done by one party only). None of them needs a message.
 - **Dealer:** random shared values, non-zero masks and Beaver triples `([a], [b], [c = a·b])`, handed to the online functions as explicit arguments so that every use of preprocessing is visible.
 - **Multiplication:** open `ε = x − a` and `δ = y − b`, then `[x·y] = [c] + ε·[b] + δ·[a] + ε·δ`.
-- **Inversion:** open `c = k·b` for a fresh non-zero mask `b`, refuse `c = 0`, and return `[k⁻¹] = c⁻¹·[b]`. One triple and one mask instead of the ~450 multiplications that computing `k^(n−2)` would cost.
+- **Inversion:** open `μ = k·β` for a fresh non-zero mask `β`, refuse `μ = 0`, and return `[k⁻¹] = μ⁻¹·[β]`. One triple and one mask instead of the ~450 multiplications that computing `k^(n−2)` would cost.
 - **Lifting:** each party publishes `x_i·G`, and the sum is `x·G` without `x` ever being reconstructed.
 
 Besides checking every operation against the plain computation (50 random runs each), the tests show what goes wrong when the rules are broken: a corrupted triple silently shifts the product, a reused triple leaks `x₁ − x₂`, a reused mask leaks `k₁/k₂`, and inverting zero is refused.
@@ -153,12 +154,12 @@ The hard case: a two-party ECDSA signature (with low `s` and strict DER) whose k
 - **Key setup (once):** the dealer shares `[d]` and the parties lift it to the full public key `P` (ECDSA has no even-y rule).
 - **Preprocessing (per signature):** the dealer hands out one package, a fresh non-zero mask and two fresh Beaver triples. The signer takes the package as an argument, so every use of it is explicit.
 - **Signing, in four rounds:**
-  1. each party picks its own nonce share, `R = k_A·G + k_B·G`, and `r = x(R) mod n`;
-  2. `[k⁻¹]` comes from a masked inversion: open `c = k·b`, then `[k⁻¹] = c⁻¹·[b]`;
+  1. each party picks its own nonce share and publishes `k_i·G`, so `R = k_A·G + k_B·G` and `r = x(R) mod n`; in parallel, the first Beaver openings of the masked inversion start;
+  2. `[k⁻¹]` comes from the masked inversion: open `μ = k·β`, then `[k⁻¹] = μ⁻¹·[β]`;
   3. `[w] = r·[d] + z` is computed locally, and `[s] = [k⁻¹]·[w]` with the second triple;
-  4. `s` is opened, normalised to low-`s` in public, and DER-encoded.
+  4. `s` is opened, normalized to low-`s` in public, and DER-encoded.
 
-Every value that gets opened (`ε, δ` twice, `c`, `s`) is hidden by fresh randomness, and `k` or `k⁻¹` are never opened, since a single known nonce gives the key away.
+Every intermediate value that gets opened (`ε` and `δ` twice, and `μ`) is hidden by fresh randomness, `s` is part of the signature anyway, and `k` or `k⁻¹` is never opened, since a single known nonce gives the key away.
 
 Compared with threshold Schnorr, the curve work is the same, but a signature costs 4 rounds instead of 2, plus 2 triples and 1 mask from the dealer instead of nothing.
 
@@ -197,6 +198,11 @@ threshold-wallet/
 │   ├── bip340-test-vectors.csv   official BIP-340 test vectors
 │   ├── test_bip340_vectors.py    signer and verifier against the vectors
 │   └── run_all.py                runs every test file, single exit code
+├── docs/
+│   ├── report.pdf                the full write-up
+│   ├── report.tex                its LaTeX source
+│   ├── references.bib            sources that are not in CryptoBib
+│   └── crypto.bib, abbrev3.bib   the CryptoBib database used for the citations
 ├── requirements.txt
 └── README.md
 ```
@@ -205,10 +211,10 @@ threshold-wallet/
 
 This prototype deliberately leaves out what a production threshold wallet needs:
 
-- **passive security only**: a device that deviates from the protocol is not detected;
+- **passive security only**: a device that deviates from the protocol is not identified; it can make the signature invalid or, for ECDSA, even turn it into a valid signature on a message of its choice;
 - **trusted dealer**: the setup party knows the key by construction (no distributed key generation);
-- **no nonce commitments**: each party picks its nonce freely, which is fine against a passive adversary but not against an active one running concurrent sessions, which is why MuSig2 and FROST add commitments or a second nonce;
-- **dealer-supplied preprocessing for ECDSA**: every signature consumes triples and a mask from the dealer, and a known or reused mask or triple leaks the key while all signatures still verify; real protocols generate this material with Paillier encryption or oblivious transfer instead;
+- **no nonce commitments**: each party picks its nonce freely, which is fine against a passive adversary but not against an active one running concurrent sessions, which is why practical protocols add nonce commitments or a second nonce;
+- **dealer-supplied preprocessing for ECDSA**: every signature consumes triples and a mask from the dealer, and a known or reused mask or triple leaks the key while all signatures still verify; real protocols generate this material with homomorphic encryption or oblivious transfer instead;
 - **simulated parties**: both devices run in one Python process, with no real network in between;
 - **no side-channel protection** in the Python code;
 - **no handling of aborts** or of persistent nonce state across sessions;
@@ -216,13 +222,12 @@ This prototype deliberately leaves out what a production threshold wallet needs:
 
 ## References
 
-- [BIP-340: Schnorr Signatures for secp256k1](https://github.com/bitcoin/bips/blob/master/bip-0340.mediawiki) and its [test vectors](https://github.com/bitcoin/bips/blob/master/bip-0340/test-vectors.csv)
-- [BIP-66: Strict DER signatures](https://github.com/bitcoin/bips/blob/master/bip-0066.mediawiki)
-- A. Dalskov, C. Orlandi, M. Keller, K. Shrishak, H. Shulman, *Securing DNSSEC Keys via Threshold ECDSA from Generic MPC* ([ePrint 2019/889](https://eprint.iacr.org/2019/889))
-- R. Bendlin, I. Damgård, C. Orlandi, S. Zakarias, *Semi-Homomorphic Encryption and Multiparty Computation* ([ePrint 2010/514](https://eprint.iacr.org/2010/514))
-- D. Beaver, *Efficient Multiparty Protocols Using Circuit Randomization*, CRYPTO 1991
-- [BIP-327: MuSig2 for BIP340-compatible Multi-Signatures](https://github.com/bitcoin/bips/blob/master/bip-0327.mediawiki)
-- C. Komlo, I. Goldberg, *FROST: Flexible Round-Optimized Schnorr Threshold Signatures* ([ePrint 2020/852](https://eprint.iacr.org/2020/852)), standardised as [RFC 9591](https://www.rfc-editor.org/rfc/rfc9591)
-- Y. Lindell, *Fast Secure Two-Party ECDSA Signing* ([ePrint 2017/552](https://eprint.iacr.org/2017/552))
-- R. Gennaro, S. Goldfeder, *Fast Multiparty Threshold ECDSA with Fast Trustless Setup* ([ePrint 2019/114](https://eprint.iacr.org/2019/114))
-- [libsecp256k1](https://github.com/bitcoin-core/secp256k1) and its Python binding [coincurve](https://github.com/ofek/coincurve)
+These are exactly the sources cited in the [write-up](docs/report.pdf).
+
+- R. Bendlin, I. Damgård, C. Orlandi, S. Zakarias, *Semi-Homomorphic Encryption and Multiparty Computation*, EUROCRYPT 2011 ([ePrint 2010/514](https://eprint.iacr.org/2010/514))
+- Binance Academy, [*Threshold Signatures Explained*](https://www.binance.com/en/academy/articles/threshold-signatures-explained), 2026
+- D. Johnson, A. Menezes, S. Vanstone, [*The Elliptic Curve Digital Signature Algorithm (ECDSA)*](https://doi.org/10.1007/s102070100002), International Journal of Information Security, 2001
+- [libsecp256k1](https://github.com/bitcoin-core/secp256k1): optimized C library for ECDSA signatures and secret/public key operations on curve secp256k1
+- C.-P. Schnorr, [*Efficient Signature Generation by Smart Cards*](https://doi.org/10.1007/BF00196725), Journal of Cryptology, 1991
+- P. Wuille, J. Nick, T. Ruffing, [*BIP-340: Schnorr Signatures for secp256k1*](https://github.com/bitcoin/bips/blob/master/bip-0340.mediawiki), 2020
+- P. Wuille, J. Nick, T. Ruffing, [*BIP-340 test vectors*](https://github.com/bitcoin/bips/blob/master/bip-0340/test-vectors.csv), 2020
