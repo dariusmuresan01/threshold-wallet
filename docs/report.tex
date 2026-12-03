@@ -1,0 +1,826 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[american]{babel}
+\usepackage{microtype}
+\usepackage[a4paper,top=2.5cm,bottom=2.5cm,left=2.5cm,right=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{mathtools}
+\usepackage{bm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{algorithm}
+\usepackage[noend]{algpseudocode}
+\usepackage{subcaption}
+\usepackage[most]{tcolorbox}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=green!40!black,urlcolor=blue!60!black]{hyperref}
+\usepackage[capitalise]{cleveref}
+\usepackage{array}
+\usepackage{float}
+
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{corollary}[theorem]{Corollary}
+\newtheorem{proposition}[theorem]{Proposition}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+\newtheorem{example}[theorem]{Example}
+\theoremstyle{remark}
+\newtheorem{remark}[theorem]{Remark}
+
+\definecolor{funccolor}{RGB}{140,40,40}
+\definecolor{protcolor}{RGB}{30,70,140}
+
+\newcounter{functionality}[section]
+\renewcommand{\thefunctionality}{\thesection.\arabic{functionality}}
+\crefname{functionality}{Functionality}{Functionalities}
+\newcounter{protocol}[section]
+\renewcommand{\theprotocol}{\thesection.\arabic{protocol}}
+\crefname{protocol}{Protocol}{Protocols}
+
+\newtcolorbox{functionality}[2]{%
+  enhanced, breakable,
+  colback=funccolor!4, colframe=funccolor,
+  fonttitle=\bfseries, coltitle=white,
+  title={\refstepcounter{functionality}\label{#2}Functionality \thefunctionality: #1},
+  boxrule=0.8pt, arc=2pt, left=6pt, right=6pt, top=4pt, bottom=4pt,
+  before skip=10pt, after skip=10pt,
+}
+
+\newtcolorbox{protocol}[2]{%
+  enhanced, breakable,
+  colback=protcolor!4, colframe=protcolor,
+  fonttitle=\bfseries, coltitle=white,
+  title={\refstepcounter{protocol}\label{#2}Protocol \theprotocol: #1},
+  boxrule=0.8pt, arc=2pt, left=6pt, right=6pt, top=4pt, bottom=4pt,
+  before skip=10pt, after skip=10pt,
+}
+
+\newtcolorbox{notebox}[1]{%
+  enhanced, breakable,
+  colback=gray!6, colframe=gray!60!black,
+  fonttitle=\bfseries, title={#1},
+  boxrule=0.6pt, arc=2pt, left=6pt, right=6pt, top=4pt, bottom=4pt,
+}
+
+\newcommand{\F}{\mathcal{F}}
+\newcommand{\Z}{\mathbb{Z}}
+\newcommand{\Prot}{\Pi}
+\newcommand{\Sim}{\mathcal{S}}
+\newcommand{\Adv}{\mathcal{A}}
+\newcommand{\bits}{\{0,1\}}
+\newcommand{\secpar}{\lambda}
+\newcommand{\negl}{\mathsf{negl}}
+\newcommand{\poly}{\mathsf{poly}}
+\newcommand{\xor}{\oplus}
+\newcommand{\sample}{\leftarrow\!\!\!\!\$\;}
+\newcommand{\PA}{\mathsf{P}_A}
+\newcommand{\PB}{\mathsf{P}_B}
+\newcommand{\PP}[1]{\mathsf{P}_{#1}}
+\newcommand{\share}[1]{[#1]}
+
+\DeclareMathOperator{\Enc}{Enc}
+\DeclareMathOperator{\Dec}{Dec}
+\DeclareMathOperator{\Gen}{Gen}
+
+\lstset{
+  basicstyle=\ttfamily\small, keywordstyle=\bfseries,
+  commentstyle=\itshape\color{gray!70!black},
+  frame=single, framerule=0.4pt, numbers=left, numberstyle=\tiny,
+  breaklines=true, showstringspaces=false, tabsize=2,
+}
+
+\title{A Threshold Wallet from BeDOZa}
+\author{Darius Mureșan}
+\date{Project Group 3, Cryptographic Computing, Aarhus University}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+A Bitcoin wallet is a single secret key, and whoever holds it controls the funds. Threshold
+signing removes this single point of failure: the key is additively shared between two devices,
+which jointly produce ordinary signatures without ever reconstructing the key. This project
+builds a two-party prototype on top of the passively secure core of BeDOZa with a trusted dealer.
+For BIP-340 Schnorr, signing is linear and only needs lifting of shares to curve points and a
+careful treatment of the even-$y$ rule on shares. For ECDSA, the inverse of the nonce and the
+product $k^{-1}(z + r \cdot d)$ are computed with a masked inversion and a Beaver multiplication,
+which consume one mask and two multiplication triples per signature. The report states exactly
+which correlated randomness the dealer provides and which values are opened, sketches the
+simulation-based security proof against a semi-honest adversary, and analyzes in depth what
+happens when one-time material is reused: a reused nonce share, mask or triple lets a party
+recover the whole key, while every signature still verifies. All signatures are accepted by the
+unmodified libsecp256k1 verifier, the reference signer reproduces the official BIP-340 test
+vectors byte for byte, and every implemented attack succeeds in all test runs.
+\end{abstract}
+
+\setcounter{tocdepth}{2}
+{\hypersetup{linkcolor=black}\tableofcontents}
+
+\clearpage
+\setcounter{page}{1}
+
+\section{Introduction}
+\label{sec:intro}
+
+Cryptocurrency wallets are built on a secret number, namely the private key
+$d$~\cite{BinanceTSS}. If the private key gets lost, the funds are gone forever, and if an
+unauthorized party gets access to it, they can spend them at any time. The key is,
+therefore, the main pillar of the wallet. Storing it in a single place (for example, on a
+piece of paper, a USB stick or a single device) is dangerous, as that place becomes an easy
+target and, once it is compromised, the entire key is exposed. At the same time, creating
+several copies protects against loss, but dramatically increases the exposure, since every
+copy adds to the attack surface.
+
+Threshold signing resolves this problem. The key is split into shares
+$d = d_A + d_B \bmod n$, held by different devices. Since $d_A$ is chosen uniformly at
+random and $d_B = d - d_A \bmod n$, each share on its own is a uniformly random number
+and reveals nothing about $d$. To sign, the devices run a secure multi-party computation
+(MPC) protocol that outputs an ordinary signature. To the blockchain and to every verifier,
+it is indistinguishable from a signature made by a single signer, so nothing has to change
+on the verifying side. Threshold wallets are an important application of MPC in
+practice~\cite{BinanceTSS}, and this project builds a simple two-party prototype of one based on 
+this idea.
+
+Bitcoin, the first cryptocurrency and the market leader since its launch, uses two signature
+schemes over the elliptic curve secp256k1: ECDSA~\cite{JohMenVan01} and, since the Taproot
+upgrade in 2021, Schnorr signatures~\cite{JC:Schnorr91} as specified in BIP-340~\cite{BIP340}.
+From the point of view of MPC, the two are very different. An ECDSA signature
+$s = k^{-1}(z + r \cdot d) \bmod n$ needs an inversion and a product of secret values, and this
+is where general-purpose MPC is needed. A Schnorr signature $s = k + e \cdot d \bmod n$, on the
+other hand, is linear in the secrets $k$ and $d$, so two parties holding additive shares of $k$
+and $d$ can compute shares of $s$ locally. Here, $n$ is the order of the curve's group, $k$ is a
+secret one-time nonce, $z$ and $e$ are hashes that depend on the message, and $r$ is derived
+from $k$.
+
+\paragraph{Contributions.}
+In this paragraph, I want to highlight the outcomes of the project to give a better overview. To 
+start with the main idea, I successfully implemented a two-party (2-of-2) threshold wallet for both 
+schemes described above, built on the passively secure core of BeDOZa~\cite{EC:BDOZ11} using a 
+trusted dealer. In more detail, the project contains the following:
+
+\begin{itemize}
+  \item Reference implementations of BIP-340 Schnorr signatures (including the standard nonce
+        derivation) and ECDSA, written by hand on top of libsecp256k1~\cite{libsecp256k1}, which 
+        is used only for curve operations and as a black-box verifier 
+        (\cref{sec:prelim,sec:implementation}).
+  \item Passive two-party arithmetic modulo $n$ with a trusted dealer: secret sharing, Beaver
+        multiplication, masked inversion and lifting of shares to curve points (\cref{sec:prelim}).
+  \item A two-party threshold Schnorr protocol compatible with BIP-340, including its even-$y$
+        rule on shares, and a two-party threshold ECDSA protocol that consumes one mask and two
+        multiplication triples per signature. For both, the report states exactly what the
+        dealer provides and which values are opened (\cref{sec:construction}).
+  \item A security analysis against a semi-honest adversary and, in depth, an analysis of what
+        happens when one-time material (nonces, nonce shares, masks and triples) is reused: in
+        each case, a party can recover the whole key while every signature still verifies
+        (\cref{sec:security}).
+  \item An evaluation with the official BIP-340 test vectors~\cite{BIP340vectors}, corrupted
+        shares and preprocessing, and implemented attacks (\cref{sec:implementation}).
+\end{itemize}
+
+The signature schemes, BeDOZa, Beaver multiplication and the masked inversion are taken from
+the literature and the course material. My own work is the implementation, the adaptation of
+these building blocks to this setting (the even-$y$ rule on shares and the exact accounting of
+what the dealer provides and what is opened), the analysis of reused one-time material, and the
+tests. \Cref{sec:conclusion} explains why this project cannot be used as a real wallet.
+
+\section{Preliminaries}
+\label{sec:prelim}
+
+In this section, I want to fix the notation and recall the tools that the rest of the report 
+relies on.
+
+\subsection{The elliptic curve secp256k1}
+\label{sec:curve}
+
+Both signature schemes work over secp256k1, the elliptic curve $y^2 = x^3 + 7$ over the field
+$\mathbb{F}_p$, where $p = 2^{256} - 2^{32} - 977$ is prime~\cite{BIP340}. Its points form a group of prime
+order $n$, generated by a fixed point $G$. I write the group additively: for a scalar
+$x \in \Z_n$, the point $X = x \cdot G$ is $G$ added to itself $x$ times. The map
+$x \mapsto x \cdot G$ is a homomorphism, that is, $(a + b) \cdot G = a \cdot G + b \cdot G$, and this
+property is used throughout the report. Computing $x \cdot G$ is fast, but recovering $x$ from $X$
+(the elliptic-curve discrete logarithm problem) is believed to be infeasible: the best known
+generic attack needs about $\sqrt{n} \approx 2^{128}$ group operations.
+
+For a point $X$, $x(X)$ and $y(X)$ denote its coordinates, and $X$ has an
+even $y$ if $y(X)$, seen as an integer in $[0, p)$, is even. Since $X$ and $-X$
+have the same $x$-coordinate and opposite parities of $y$, the $x$-coordinate together with the
+rule ``even $y$'' identifies a point uniquely. I write $\mathrm{bytes}_{32}(x)$ for the 32-byte
+big-endian encoding of an integer $x$, $\mathrm{int}(\cdot)$ for its inverse, and $\|$ for
+concatenation. BIP-340 also uses tagged hashes
+$H_t(x) = \mathrm{SHA256}(\mathrm{SHA256}(t) \,\|\, \mathrm{SHA256}(t) \,\|\, x)$, where the tag $t$
+keeps hashes made for different purposes apart~\cite{BIP340}.
+
+\subsection{The two signature schemes}
+\label{sec:sigs}
+
+\paragraph{Schnorr signatures.}
+Schnorr signatures~\cite{JC:Schnorr91} are used in Bitcoin in the form specified by
+BIP-340~\cite{BIP340}, whose public keys are x-only. The signer picks a private key
+$d \in [1, n-1]$ and computes $P = d \cdot G$; if $y(P)$ is odd, it replaces $d$ by
+$n - d$, so that $P$ has an even $y$. The public key is the 32-byte value $x(P)$.
+To sign a message $m$, the signer derives the nonce from the key, the message and 32 fresh random
+bytes $\mathit{aux}$: $t = \mathrm{bytes}_{32}(d) \oplus H_{\mathsf{aux}}(\mathit{aux})$ and
+$k = \mathrm{int}(H_{\mathsf{nonce}}(t \,\|\, x(P) \,\|\, m)) \bmod n$. It computes
+$R = k \cdot G$ and, if $y(R)$ is odd, replaces $k$ by $n - k$. Then
+\[
+  e = \mathrm{int}(H_{\mathsf{challenge}}(x(R) \,\|\, x(P) \,\|\, m)) \bmod n,
+  \qquad s = k + e \cdot d \bmod n,
+\]
+and the signature is $\sigma = x(R) \,\|\, \mathrm{bytes}_{32}(s)$, 64 bytes in total.
+The verifier takes the point $P$ with $x$-coordinate $x(P)$ and even $y$, reads $r$ and
+$s$ from $\sigma$, checks that $r < p$ and $s < n$, and computes $R' = s \cdot G - e \cdot P$.
+It accepts if and only if $R'$ is not the point at infinity, has an even $y$, and
+$x(R') = r$. This works because $s \cdot G = k \cdot G + e \cdot d \cdot G = R + e \cdot P$.
+
+\paragraph{ECDSA.}
+With $P = d \cdot G$ and $z = \mathrm{int}(\mathrm{SHA256}(m)) \bmod n$, the
+signer~\cite{JohMenVan01} picks a random nonce $k \in [1, n-1]$ and computes
+\[
+  r = x(k \cdot G) \bmod n, \qquad s = k^{-1}(z + r \cdot d) \bmod n,
+\]
+starting again if $r = 0$ or $s = 0$. Since both $(r, s)$ and $(r, n - s)$ are valid,
+libsecp256k1~\cite{libsecp256k1} only accepts the low-$s$ form $s \le n/2$, so the signer
+replaces $s$ by $n - s$ when needed. The pair $(r, s)$ is then encoded in DER (Distinguished
+Encoding Rules), the binary format that Bitcoin requires for ECDSA signatures: a
+sequence of two integers, each written in minimal form together with its length. The verifier 
+then computes $R' = (z \cdot s^{-1}) \cdot G + (r \cdot s^{-1}) \cdot P$ and accepts if and only 
+if $R'$ is not the point at infinity and $x(R') \bmod n = r$. This works because
+$R' = s^{-1}(z + r \cdot d) \cdot G = k \cdot G$.
+
+Both schemes break completely if the same nonce $k$ is used twice: two such signatures reveal $d$
+by simple linear algebra (\cref{sec:security}).
+
+\subsection{Secret sharing and passive BeDOZa}
+\label{sec:bedoza}
+
+A value $x \in \Z_n$ is \emph{shared} as $\share{x} = (x_A, x_B)$: party $\PA$ holds $x_A$, chosen
+uniformly at random, and party $\PB$ holds $x_B = x - x_A \bmod n$. Each share on its own is
+uniformly random, and $\mathsf{Open}(\share{x})$ means that both parties send their shares and
+add them. Linear operations need no communication: the parties compute $\share{x} + \share{y}$,
+$\alpha \cdot \share{x}$ and $\share{x} + \alpha$ for a public $\alpha$ locally, where in the last
+case only $\PA$ adds $\alpha$, so that it is not counted twice. This is the passive core of
+BeDOZa~\cite{EC:BDOZ11}, without the MACs that give security against active adversaries.
+Operations that are not linear need correlated randomness, which in this project comes from a
+trusted dealer, modeled as the functionality $\F_{\mathrm{Prep}}$ in \cref{func:prep} below.
+
+\begin{functionality}{Trusted dealer}{func:prep}
+On each request, $\F_{\mathrm{Prep}}$ samples fresh values, sends $\PA$ its shares and $\PB$ its
+shares, and then forgets everything:
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+  \item $(\mathsf{key})$: sample $d \in [1, n-1]$ and output $\share{d}$;
+  \item $(\mathsf{triple})$: sample $a, b \in \Z_n$ and output $\share{a}, \share{b}, \share{c}$
+        with $c = a \cdot b$;
+  \item $(\mathsf{mask})$: sample $\beta \in \Z_n^{*}$ (the nonzero elements of $\Z_n$) and
+        output $\share{\beta}$.
+\end{itemize}
+Every triple and every mask must be used only once.
+\end{functionality}
+
+\paragraph{Beaver multiplication.}
+Given $\share{x}$, $\share{y}$ and a fresh triple $(\share{a}, \share{b}, \share{c})$, the parties
+open $\epsilon = x - a$ and $\delta = y - b$ and compute locally
+\begin{equation}\label{eq:beaver}
+  \share{xy} = \share{c} + \epsilon \cdot \share{b} + \delta \cdot \share{a} + \epsilon\delta,
+\end{equation}
+which is correct because $xy = (a + \epsilon)(b + \delta)$. The opened values $\epsilon$ and
+$\delta$ reveal nothing, because $a$ and $b$ are uniformly random and each party only knows its
+own share of them.
+
+\paragraph{Masked inversion.}
+Given $\share{k}$, a fresh mask $\share{\beta}$ and a triple, the parties compute
+$\share{\mu} = \share{k} \cdot \share{\beta}$ with \cref{eq:beaver}, open $\mu = k\beta$, and set
+$\share{k^{-1}} = \mu^{-1} \cdot \share{\beta}$, since $\mu^{-1}\beta = k^{-1}$. The value $\mu$ is
+zero only if $k = 0$, and in that case the parties start again. Because $\beta$ is uniformly
+random in $\Z_n^{*}$, for $k \neq 0$ the opened $\mu$ is also uniformly random in $\Z_n^{*}$ and
+reveals nothing about $k$.
+
+\paragraph{Lifting.}
+$\mathsf{Lift}(\share{x})$: each party publishes $X_i = x_i \cdot G$, and both compute
+$X = X_A + X_B = x \cdot G$ using the homomorphism from \cref{sec:curve}, without opening $x$.
+Given $X$ and its own share, a party can compute the other party's point $X_B = X - X_A$ by
+itself, so lifting reveals nothing beyond $X$.
+
+\subsection{Security model}
+\label{sec:model}
+
+I consider two parties, $\PA$ and $\PB$, and a static semi-honest adversary that corrupts
+one of them before the protocol starts: the corrupted party follows the protocol, but tries to
+learn more than it should from everything it sees during the execution (its view). The
+dealer is trusted, so the protocols are analyzed in the $\F_{\mathrm{Prep}}$-hybrid model. A protocol securely computes a functionality if, for each party, there is a simulator
+that produces a view from that party's input and output alone, such that the simulated view
+together with the outputs of both parties is distributed like the real view and outputs. In
+other words, a party learns nothing beyond what its own output already tells it.
+
+Both protocols in this report aim to compute the threshold signing functionality
+$\F_{\mathrm{TSig}}^{\Sigma}$ in \cref{func:tsig} below, for
+$\Sigma \in \{\text{BIP-340 Schnorr}, \text{ECDSA}\}$. In $\F_{\mathrm{TSig}}^{\Sigma}$ the nonce is
+uniformly random, whereas the single-signer reference code derives it as in BIP-340
+(\cref{sec:sigs}); \cref{sec:security} explains why a nonce share must never be derived
+deterministically.
+
+\begin{functionality}{Threshold signing}{func:tsig}
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+  \item $(\mathsf{keygen})$ from both parties: sample a key pair $(d, P)$ of $\Sigma$, store $d$,
+        and send the public key $P$ to both parties.
+  \item $(\mathsf{sign}, m)$ from both parties: compute $\sigma \gets \Sigma.\mathsf{Sign}(d, m)$
+        with a fresh, uniformly random nonce, and send $\sigma$ to both parties.
+\end{itemize}
+The private key $d$ never leaves the functionality.
+\end{functionality}
+
+\section{Construction}
+\label{sec:construction}
+
+\subsection{Two-party threshold Schnorr (BIP-340)}
+\label{sec:tschnorr}
+
+A Schnorr signature is linear in the secrets, so \cref{prot:schnorr} only needs local
+operations and lifting: no triples and no masks. The only subtle point is the even-$y$ rule of
+BIP-340. The parties cannot negate $d$ or $k$ directly, since nobody knows them, but they can
+negate their shares: $(n - d_A) + (n - d_B) \equiv n - d \pmod n$. The decision depends only on
+the public point, so both parties always take the same one.
+
+\begin{protocol}{Two-party threshold Schnorr}{prot:schnorr}
+\textbf{Key generation (once).}
+\begin{enumerate}[leftmargin=1.8em,itemsep=1pt]
+  \item $\F_{\mathrm{Prep}}$ outputs $\share{d}$. Each $\PP{i}$ publishes $D_i = d_i \cdot G$, and
+        both compute $P = D_A + D_B$ (this is $\mathsf{Lift}(\share{d})$).
+  \item If $\mathsf{y}(P)$ is odd, each $\PP{i}$ sets $d_i \gets n - d_i$ and $D_i \gets -D_i$.
+        The public key is $x(P)$.
+\end{enumerate}
+\textbf{Signing a message $m$.}
+\begin{enumerate}[leftmargin=1.8em,itemsep=1pt]
+  \item[R1.] Each $\PP{i}$ samples a nonce share $k_i \in [1, n-1]$ uniformly at random and sends
+        $R_i = k_i \cdot G$. Both compute $R = R_A + R_B$. If $\mathsf{y}(R)$ is odd, each $\PP{i}$
+        sets $k_i \gets n - k_i$ and $R_i \gets -R_i$ (so $R$ becomes $-R$). Both compute
+        $e = \mathrm{int}(H_{\mathsf{challenge}}(x(R) \,\|\, x(P) \,\|\, m)) \bmod n$.
+  \item[R2.] Each $\PP{i}$ sends $s_i = k_i + e \cdot d_i \bmod n$. Both compute
+        $s = s_A + s_B \bmod n$ and output $\sigma = x(R) \,\|\, \mathrm{bytes}_{32}(s)$.
+\end{enumerate}
+\end{protocol}
+
+\begin{proposition}\label{prop:schnorr}
+The output of $\Prot_{\mathrm{Sch}}$ is a valid BIP-340 signature on $m$ under the public key
+$x(P)$.
+\end{proposition}
+
+\begin{proof}
+After the adjustments, $P = (d_A + d_B) \cdot G$ and $R = (k_A + k_B) \cdot G$ both have an even
+$y$, and $e$ is exactly the BIP-340 challenge for $R$, $P$ and $m$. Therefore
+\[
+  s \cdot G = (k_A + k_B) \cdot G + e \cdot (d_A + d_B) \cdot G = R + e \cdot P,
+\]
+which is the verification equation of \cref{sec:sigs}.
+\end{proof}
+
+If a party sends a wrong $s_i$, the final signature is invalid: $s' = s + \eta$ gives
+$s' \cdot G = R + e \cdot P + \eta \cdot G$. With the adjusted $R_i$ and $D_i$, the check
+$s_i \cdot G = R_i + e \cdot D_i$ (\emph{partial verification}) would even show which party sent
+the wrong value; I describe it, but did not implement it. Per signature, each party sends one
+point and one scalar in two rounds, performs one scalar multiplication, and uses no material
+from the dealer. The nonce shares must be fresh for every signature, as \cref{sec:security} shows.
+
+\subsection{Two-party threshold ECDSA}
+\label{sec:tecdsa}
+
+For ECDSA, the parties must compute $k^{-1}$ and the product $k^{-1} \cdot (z + r \cdot d)$
+without ever opening $k$: a single known nonce reveals the key as
+$d = (s \cdot k - z) \cdot r^{-1} \bmod n$. \Cref{prot:ecdsa} computes $k^{-1}$ with the masked
+inversion and $s$ with a Beaver multiplication (\cref{sec:bedoza}). For every signature, and
+before the message is known, the dealer provides a preprocessing package of one mask
+$\share{\beta}$ and two triples $T_1 = (\share{a_1}, \share{b_1}, \share{c_1})$ and
+$T_2 = (\share{a_2}, \share{b_2}, \share{c_2})$.
+
+\begin{protocol}{Two-party threshold ECDSA $\Prot_{\mathrm{ECDSA}}$}{prot:ecdsa}
+\textbf{Key generation (once).}\\[1em]
+$\F_{\mathrm{Prep}}$ outputs $\share{d}$, and the parties compute
+$P = \mathsf{Lift}(\share{d}) = D_A + D_B$, with $D_i = d_i \cdot G$. Unlike BIP-340, ECDSA has no
+even-$y$ rule.\\[1em]
+\textbf{Preprocessing (per signature).}\\[1em]
+$\F_{\mathrm{Prep}}$ outputs a mask $\share{\beta}$ and two
+triples $T_1$ and $T_2$.\\[1em]
+\textbf{Signing a message $m$}, with $z = \mathrm{int}(\mathrm{SHA256}(m)) \bmod n$.
+\begin{enumerate}[leftmargin=1.8em,itemsep=1pt]
+  \item[R1.] Each $\PP{i}$ samples a nonce share $k_i \in [1, n-1]$ uniformly at random and sends
+        $R_i = k_i \cdot G$. Both compute $R = R_A + R_B$ and $r = x(R) \bmod n$, and start
+        again if $r = 0$. In parallel, they open $\epsilon_1 = k - a_1$ and $\delta_1 = \beta - b_1$.
+  \item[R2.] Locally,
+        $\share{\mu} = \share{c_1} + \epsilon_1 \cdot \share{b_1} + \delta_1 \cdot \share{a_1}
+        + \epsilon_1\delta_1$. They open $\mu = k\beta$ (and start again if $\mu = 0$) and set
+        $\share{k^{-1}} = \mu^{-1} \cdot \share{\beta}$.
+  \item[R3.] Locally, $\share{w} = r \cdot \share{d} + z$, where only $\PA$ adds $z$. They open
+        $\epsilon_2 = k^{-1} - a_2$ and $\delta_2 = w - b_2$.
+  \item[R4.] Locally,
+        $\share{s} = \share{c_2} + \epsilon_2 \cdot \share{b_2} + \delta_2 \cdot \share{a_2}
+        + \epsilon_2\delta_2$. They open $s$ (and start again if $s = 0$), set $s \gets n - s$ if
+        $s > n/2$, and output the DER encoding of $(r, s)$.
+\end{enumerate}
+\end{protocol}
+
+\begin{proposition}\label{prop:ecdsa}
+The output of $\Prot_{\mathrm{ECDSA}}$ is a valid low-$s$ ECDSA signature on $m$ under the public
+key $P$.
+\end{proposition}
+
+\begin{proof}
+By \cref{eq:beaver}, the opened value is $\mu = k\beta$, so $\mu^{-1}\beta = k^{-1}$ and
+$\share{k^{-1}}$ is a sharing of the inverse of the nonce $k = k_A + k_B$. A second application of
+\cref{eq:beaver} gives $s = k^{-1}(z + r \cdot d)$, which is exactly the ECDSA signature for the
+nonce $k$, with $r = x(k \cdot G) \bmod n$. Replacing $s$ by $n - s$ keeps the signature
+valid, because the verifier then computes $-R$, which has the same $x$-coordinate as $R$.
+\end{proof}
+
+The low-$s$ check compares $s$ with $n/2$, which is not a linear operation and would be expensive
+inside MPC. It is not needed there: $s$ is part of the output anyway, so it is normalized after
+opening. The values opened in one signature are $R_A$, $R_B$, $\epsilon_1$, $\delta_1$, $\mu$,
+$\epsilon_2$, $\delta_2$ and $s$; neither $k$ nor $k^{-1}$ is ever opened. Signing takes four
+rounds, and each party sends one point and six scalars. A corrupted triple makes the signature
+invalid, but, unlike for Schnorr, there is no simple check that shows which party or which triple
+was wrong. The restarts for $r = 0$, $\mu = 0$ or $s = 0$ happen only with negligible probability.
+
+\section{Security Analysis}
+\label{sec:security}
+
+\subsection{Passive security}
+\label{sec:proof}
+
+\begin{theorem}\label{thm:passive}
+If every triple and every mask is used only once, $\Prot_{\mathrm{Sch}}$ and
+$\Prot_{\mathrm{ECDSA}}$ securely compute $\F_{\mathrm{TSig}}^{\mathrm{Schnorr}}$ and
+$\F_{\mathrm{TSig}}^{\mathrm{ECDSA}}$, respectively, in the $\F_{\mathrm{Prep}}$-hybrid model,
+against a static semi-honest adversary that corrupts one party. For $q$ signatures, the simulated
+and the real views are statistically close, with distance $O(q/n)$.
+\end{theorem}
+
+\begin{proof}[Proof sketch]
+I simulate a corrupted $\PA$; the case of $\PB$ is symmetric. The simulator plays
+$\F_{\mathrm{Prep}}$ towards $\PA$, so it chooses $\PA$'s shares itself (each share on its own is
+uniformly random), and it runs $\PA$ on a uniformly random tape, so it knows $d_A$ and every
+$k_A$. It receives $P$ and the signatures from $\F_{\mathrm{TSig}}$.
+
+\emph{Schnorr.} Let $P^\ast$ and $R^\ast$ be the points with even $y$ whose $x$-coordinates are
+$\mathsf{x}(P)$ and $\mathsf{x}(R)$ from the output. In the real protocol, $d \cdot G$ and
+$(k_A + k_B) \cdot G$ are uniformly random points, so each of $\pm P^\ast$ (and $\pm R^\ast$)
+appears with probability $1/2$. The simulator therefore picks $\gamma_P, \gamma_R \in \{\pm 1\}$
+uniformly at random and sends $D_B = \gamma_P P^\ast - d_A \cdot G$ and
+$R_B = \gamma_R R^\ast - k_A \cdot G$. $\PA$ then takes the same negation decisions as in the real
+protocol and obtains its adjusted shares $d_A'$ and $k_A'$, and the simulator sends
+$s_B = s - (k_A' + e \cdot d_A')$. In both worlds, $D_B$ and $R_B$ are determined by the public
+points and $\PA$'s own values, and $s_B$ by the output, so the views have the same distribution,
+up to the $O(1/n)$ bias of $k = k_A + k_B$ (which can never equal $k_A$ and is $0$ with
+probability $1/(n-1)$).
+
+\emph{ECDSA.} The simulator sends $D_B = P - d_A \cdot G$. For a signature $(r, s)$, it chooses
+$\epsilon_1, \delta_1, \epsilon_2, \delta_2$ uniformly from $\Z_n$ and $\mu$ uniformly from
+$\Z_n^{*}$, and it sets the opened value $\hat{s}$ to $s$ or $n - s$ with probability $1/2$ each.
+It sends $R_B = \hat{s}^{-1}(z \cdot G + r \cdot P) - k_A \cdot G$ and, for each of $\epsilon_1$,
+$\delta_1$, $\mu$, $\epsilon_2$, $\delta_2$ and $\hat{s}$ in turn, the share of $\PB$ that makes
+the opening equal to the chosen value. This is possible because $\PA$'s own share is determined
+by its shares from the dealer and the earlier openings. The result matches the real distribution:
+\begin{itemize}[leftmargin=1.2em,itemsep=1pt]
+  \item $\epsilon_1, \delta_1, \epsilon_2, \delta_2$ are masked by $a_1, b_1, a_2, b_2$, which are
+        fresh, uniformly random and known to $\PA$ only through its shares;
+  \item $\mu = k\beta$ is uniformly random in $\Z_n^{*}$ and independent of everything else,
+        because $\beta$ is (the only other place where $\beta$ appears, $\delta_1$, is masked by
+        $b_1$);
+  \item given $r$, the nonce is $k$ or $-k$ with probability $1/2$ each, so the opened
+        $\hat{s}$ is $s$ or $n - s$ with probability $1/2$, and
+        $R = \hat{s}^{-1}(z \cdot G + r \cdot P)$ also holds in the real protocol.
+\end{itemize}
+Each operation uses its own fresh randomness, so the simulations of the individual steps
+compose. The unforgeability of the output signatures is a property of the signature scheme
+itself, not of the protocols.
+\end{proof}
+
+The proof uses the freshness assumption in every step: each opened value is a one-time pad under
+fresh randomness that the corrupted party only knows a share of (the dealer's triples and masks
+for ECDSA, the other party's nonce share for Schnorr). The next subsection shows what happens
+when this assumption fails.
+
+\subsection{In depth: reusing one-time material}
+\label{sec:reuse}
+
+\Cref{tab:reuse} lists every way of reusing or changing one-time material that I studied,
+together with the resulting key recovery. Insiders see the raw opened $s$ and the parity
+decisions, so for them each linear formula has a single solution (the quadratic in the
+seventh row has two roots, which are told apart by checking $k \cdot G = R$). From the public
+low-$s$ signatures alone there are up to four candidates, and the correct one is the one that
+matches the public key. The derivations are in \cref{app:security}.
+
+\crefalias{section}{appendix}
+
+\begin{table}[H]
+\centering
+\small
+\caption{Reused or changed one-time material. \emph{Valid}: the affected signatures are still
+accepted by the verifier. \emph{Both}: both parties. \emph{Tested}: ``key'' = key recovery is
+implemented and succeeds in 50/50 runs; ``valid'' = the test only checks that the signatures
+still verify; ``reject'' = the test checks that the signature is rejected; ``---'' = analysis
+only.}
+\label{tab:reuse}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{1.3cm}>{\raggedright\arraybackslash}p{6.6cm}cc@{}}
+\toprule
+Reused / changed & Learned by & Leaked relation $\Rightarrow$ key & Valid & Tested \\
+\midrule
+Nonce, one signer, Schnorr & anyone & $d = (s_1 - s_2)(e_1 - e_2)^{-1}$ & yes & key \\
+Nonce, one signer, ECDSA & anyone & $k = (z_1 - z_2)(s_1 \mp s_2)^{-1}$, then $d = (s_1 k - z_1) r^{-1}$ & yes & key \\
+Nonce share $k_A$, threshold Schnorr & $\PB$ & $d_A = (s_{A,1} - \gamma s_{A,2})(e_1 - \gamma e_2)^{-1}$, with public $\gamma = \pm 1$ & yes & key \\
+Nonce share $k_A$, threshold ECDSA & $\PB$ & $\Delta = k_1 - k_2 = k_{B,1} - k_{B,2}$ $\Rightarrow$ \cref{eq:delta} & yes & key \\
+Mask $\beta$ in two signatures & both & $\lambda = \mu_1 \mu_2^{-1} = k_1 k_2^{-1}$ $\Rightarrow$ \cref{eq:mask} & yes & key \\
+Triple $T_1$ in two signatures & both & $\Delta = \epsilon_1 - \epsilon_1' = k_1 - k_2$ $\Rightarrow$ \cref{eq:delta} & yes & --- \\
+One triple for both products & both & $\theta = \epsilon_1 - \epsilon_2 = k - k^{-1}$, so $k^2 - \theta k - 1 = 0$ & yes & valid \\
+Mask changed by the dealer & --- & none; if $\beta$ is \emph{known}: $k = \mu \beta^{-1}$ & yes & valid \\
+Triple corrupted ($c_i + 1$) & --- & none & \textbf{no} & reject \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Single signer.}
+Two signatures with the same nonce $k$ share $R$ (or $r$). For Schnorr,
+$s_1 - s_2 = (e_1 - e_2) \cdot d$; for ECDSA, $(s_1 - s_2) \cdot k = z_1 - z_2$, up to the signs
+removed by low-$s$. In both cases the key follows by simple linear algebra, which is why nonce
+reuse is catastrophic. This is also the reason why BIP-340 derives the nonce from the key, the
+message and fresh randomness: even with a bad random number generator, two different messages
+never get the same nonce.
+
+\paragraph{One careless party is enough.}
+In threshold Schnorr, suppose that $\PA$ reuses its nonce share $k_A$, while $\PB$ samples fresh
+ones. The joint nonces differ, so nobody outside can see a problem, but $\PB$ receives
+$s_{A,j} = \gamma_j k_A + e_j d_A$ for $j = 1, 2$, where the signs $\gamma_j$ are the public parity
+decisions. This gives $d_A$ and, together with $\PB$'s own share, the whole key. For the same
+reason, a nonce share must \emph{not} be derived deterministically from the key share and the
+message: a malicious $\PB$ could make $\PA$ sign the same message twice with different $R_B$, so
+that $\PA$ uses the same $k_A$ under two different challenges. In threshold ECDSA, the same mistake
+gives $\PB$ the difference $\Delta = k_1 - k_2 = k_{B,1} - k_{B,2}$, which it computes from its own
+shares. Since $k_j = (z_j + r_j d) \, s_j^{-1}$, the difference $\Delta$ is linear in $d$, and
+\begin{equation}\label{eq:delta}
+  d = \bigl(\Delta - z_1 s_1^{-1} + z_2 s_2^{-1}\bigr)\bigl(r_1 s_1^{-1} - r_2 s_2^{-1}\bigr)^{-1}.
+\end{equation}
+
+\paragraph{Preprocessing reuse in threshold ECDSA.}
+A mask used in two signatures turns the multiplicative one-time pad into a two-time pad, and both
+parties see $\lambda = \mu_1 \mu_2^{-1} = k_1 k_2^{-1}$. Substituting $k_j = (z_j + r_j d) \, s_j^{-1}$
+into $k_1 = \lambda k_2$ again gives a linear equation in $d$:
+\begin{equation}\label{eq:mask}
+  d = \bigl(\lambda s_1 z_2 - s_2 z_1\bigr)\bigl(s_2 r_1 - \lambda s_1 r_2\bigr)^{-1}.
+\end{equation}
+Reusing $T_1$ in two signatures leaks $\epsilon_1 - \epsilon_1' = k_1 - k_2$, which is exactly
+the $\Delta$ of \cref{eq:delta}. Even inside a single signature, using one triple for both
+products leaks $\theta = \epsilon_1 - \epsilon_2 = k - k^{-1}$. The quadratic
+$k^2 - \theta k - 1 = 0$ has the roots $k$ and $-k^{-1}$ (indeed,
+$\theta^2 + 4 = (k + k^{-1})^2$), so one signature is already enough.
+
+\paragraph{What the verifier sees.}
+In all of these cases the signatures are perfectly valid, and the tests confirm that a changed
+mask and a triple used twice in one signature still give accepted signatures. The only failure
+that the verifier catches is a corrupted triple, which breaks correctness rather than secrecy.
+The general lesson is that \emph{any} known affine relation $k_1 = \alpha k_2 + \alpha'$ between
+two nonces (equality, difference or ratio) gives a linear equation in $d$, for Schnorr as for
+ECDSA, and that in threshold ECDSA such relations can come from the preprocessing as well as
+from the nonces themselves. A valid signature proves correctness, not security, so correctness
+tests cannot detect these failures. A real implementation must therefore keep persistent state
+that guarantees one-time use, also across aborted sessions and crashes.
+
+\section{Implementation and Experiments}
+\label{sec:implementation}
+
+\paragraph{Setup.}
+The prototype is written in Python~3.12 with \texttt{coincurve}~21.0.0, a Python binding to
+libsecp256k1~\cite{libsecp256k1}, and was developed and tested on a MacBook Pro (Apple M1) under
+macOS. The library is only used as a black box: for computing $k \cdot G$, adding points, parsing
+and encoding points, and verifying signatures. Everything at the level of scalars is written by
+hand: tagged hashes, the parity adjustments, the BIP-340 nonce derivation, low-$s$, DER encoding
+and decoding, and all of the MPC. Both parties are simulated in one process: a shared value is a
+pair of Python integers, and opening adds the two shares, so every opening stands for one message
+per party. Preprocessing is passed explicitly as an argument (for example
+\texttt{multiply(x, y, triple)} and \texttt{invert(k, mask, triple)}, where \texttt{mask} is
+$\beta$), which makes one-time use visible in the code and makes negative tests possible.
+\Cref{tab:files} lists the source files.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Source files (lines of code without comments and blank lines; each file in
+\texttt{src/} ends with its own tests).}
+\label{tab:files}
+\begin{tabular}{@{}lr>{\raggedright\arraybackslash}p{9.2cm}@{}}
+\toprule
+File & LoC & Content \\
+\midrule
+\texttt{src/schnorr.py} & 88 & BIP-340 helpers and signer, with the standard nonce derivation \\
+\texttt{src/ecdsa.py} & 65 & ECDSA signer with low-$s$ and strict DER \\
+\texttt{src/nonce\_reuse.py} & 109 & key recovery from a reused nonce, for both schemes \\
+\texttt{src/bedoza.py} & 109 & sharing, local operations, dealer, Beaver multiplication, masked inversion, lifting \\
+\texttt{src/threshold\_schnorr.py} & 140 & \cref{prot:schnorr} and the attack on a reused nonce share \\
+\texttt{src/threshold\_ecdsa.py} & 211 & \cref{prot:ecdsa}, corrupted and reused preprocessing, and the attacks behind \cref{eq:delta,eq:mask} \\
+\texttt{tests/test\_bip340\_vectors.py} & 36 & the official BIP-340 test vectors \\
+\texttt{tests/run\_all.py} & 27 & runs all seven test files and returns a single exit code \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Test strategy.}
+Correctness checks run 50 times with fresh keys, nonces and messages, so that bugs which appear
+only for one parity of $y$ are caught with overwhelming probability; the attack loops run 50 times
+with fresh nonces and messages under one key per loop, and the negative and leakage checks run
+once. The suite combines five kinds of tests. \emph{Correctness tests} check that every
+single-signer and threshold signature is accepted by libsecp256k1, and that every MPC operation
+agrees with the same computation in the clear. \emph{Negative tests} check that a modified
+message, $r$ or $s$, another public key, the high-$s$ twin $(r, n - s)$, a corrupted DER encoding,
+a corrupted partial signature (simulated by adding 1 to $s$) and a corrupted triple in either
+multiplication of \cref{prot:ecdsa} are all rejected. \emph{Known-answer tests} use fixed values
+for the tagged hash, for $x(G)$ and for DER encodings worked out by hand, together with the
+official BIP-340 vectors below. \emph{Attack tests} run every key recovery marked ``key'' in
+\cref{tab:reuse}: each one recovers the key in 50/50 runs and uses it to forge a signature on a
+new message that the verifier accepts, while the attacks on nonces and nonce shares fail with
+\texttt{ValueError} when the nonces are fresh. \emph{Leakage tests} check the relations behind
+the attacks directly, for example that a triple used for $x_1$ and $x_2$ gives
+$\epsilon - \epsilon' = x_1 - x_2$ and that a reused mask gives $\mu_1 \mu_2^{-1} = k_1 k_2^{-1}$.
+
+\paragraph{BIP-340 test vectors.}
+The official file~\cite{BIP340vectors} contains 19 vectors. For the 8 that include a private key
+(vectors 0--3 and 15--18), the signer must reproduce the public key and the 64-byte signature
+\emph{byte for byte} from the key, the message and the given \texttt{aux\_rand}. This is stronger
+than ``the verifier accepts'': a signer with a different nonce derivation produces valid
+signatures that differ from the official ones. Vector~3 is the only one whose public key has an
+odd $y$, so it is the only one that catches a nonce derived from the key \emph{before} the
+negation, and vectors 15--18 use messages of 0, 1, 17 and 100 bytes. For all 19 vectors, the
+verifier must accept or reject exactly as the file says. The rejected vectors cover a public key
+that is not on the curve or exceeds the field size, an $R$ with odd $y$, the point at infinity,
+$r = p$, $s = n$, a negated message and a negated $s$; libsecp256k1 refuses to parse the two
+invalid public keys at all, and the test counts this as a rejection. All 8 signatures are
+reproduced and all 19 results match. To check that the test can actually fail, I temporarily
+changed the tag \texttt{BIP0340/aux}: the test then fails at vector~0.
+
+\begin{notebox}{Reproducing the results}
+Repository \url{https://github.com/dariusmuresan01/threshold-wallet}, commit \texttt{62f15f9}.
+\begin{lstlisting}[language=bash,numbers=none,frame=none,basicstyle=\ttfamily\footnotesize]
+pip install -r requirements.txt        # coincurve==21.0.0
+python tests/run_all.py                # 7/7 passed, exit code 0
+\end{lstlisting}
+The only external input is \texttt{tests/bip340-test-vectors.csv}, a byte-identical copy of the
+official file. Apart from a few hard-coded known-answer values, small keys and fixed messages,
+the tests draw fresh randomness from Python's \texttt{secrets} module on every run. The results
+are counts and success rates, not running times.
+\end{notebox}
+
+\paragraph{Cost comparison.}
+\Cref{tab:cost} compares the two protocols per signature, counted from
+\cref{prot:schnorr,prot:ecdsa} and from the implementation. Both need a single scalar
+multiplication per party, so the price of ECDSA lies entirely in interaction and preprocessing:
+twice the rounds, six opened scalars instead of one, and seven shared values from the dealer for
+every signature. The extra rounds are not inherent: if $R$, $\share{k^{-1}}$ and
+$\share{k^{-1}d}$ are computed before the message is known, signing only has to open $s$.
+Without a trusted dealer, producing this material is the expensive part of real threshold ECDSA
+protocols.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Cost per signature of the two protocols, after key generation (messages per party).}
+\label{tab:cost}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}p{5.0cm}>{\raggedright\arraybackslash}p{5.6cm}@{}}
+\toprule
+ & Threshold Schnorr (\cref{prot:schnorr}) & Threshold ECDSA (\cref{prot:ecdsa}) \\
+\midrule
+Rounds & 2 & 4 \\
+Sent per party & 1 point, 1 scalar & 1 point, 6 scalars \\
+Dealer material & none & 1 mask and 2 triples (7 shared scalars) \\
+Opened values & $R$, $s$ & $R$, $\epsilon_1, \delta_1, \mu, \epsilon_2, \delta_2$, $s$ \\
+Scalar multiplications & 1 & 1 \\
+Wrong share detected & yes, and attributable with partial verification & yes, but not attributable \\
+Wrong mask detected & --- & no \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Discussion and Conclusion}
+\label{sec:conclusion}
+
+This project built a two-party threshold wallet for both Bitcoin signature schemes, whose
+signatures are indistinguishable from single-signer signatures and are accepted by the standard
+verifier. Schnorr is natural for MPC: linearity makes signing as cheap in computation as the
+single-signer case, at the cost of two rounds, and the only difficulties are encoding details
+such as x-only keys and the even-$y$ rule on shares. ECDSA needs real MPC, and the analysis in
+\cref{sec:reuse} shows where its fragility lies: every piece of one-time material is a potential
+two-time pad for the key, and the verifier cannot tell.
+
+\paragraph{Why this is not a real wallet.}
+\begin{itemize}[leftmargin=1.2em,itemsep=1pt]
+  \item \emph{Trusted dealer.} The dealer knows $d$ and all the preprocessing, so it is again a
+        single point of failure, which is exactly what threshold signing is meant to remove.
+        Real systems generate the key with a distributed key generation protocol and replace the
+        dealer's triples by two-party multiplication based on oblivious transfer or homomorphic
+        encryption.
+  \item \emph{Passive security only.} An active party can send wrong values, and neither protocol
+        checks its output before releasing it. Usually this only produces an invalid signature
+        (for Schnorr, partial verification would also identify the culprit). In
+        $\Prot_{\mathrm{ECDSA}}$, however, $z$ enters only through $\share{w} = r \cdot \share{d} + z$,
+        so a party that adds $z' - z$ to its share of $w$ turns the output into a valid signature
+        on a message $m'$ of its choice. Likewise, using $\epsilon + 1$ instead of $\epsilon$ in
+        \cref{eq:beaver} turns $xy$ into $xy + y$. The MACs of BeDOZa, or zero-knowledge proofs,
+        are needed to prevent this.
+  \item \emph{Nonce round without commitments.} An active $\PB$ can choose $R_B$ after seeing
+        $R_A$; across many concurrent sessions, this enables forgery attacks on Schnorr. Practical
+        protocols let each party commit to its nonce first, or contribute two nonces per
+        signature.
+  \item \emph{State and availability.} One-time use of nonce shares, masks and triples is left to
+        the caller: there is no persistent state and no handling of aborted sessions, and
+        \cref{sec:reuse} shows what is at stake. A 2-of-2 wallet also loses the funds when one
+        device is lost, while real wallets use $t$-of-$n$ sharing.
+  \item \emph{Engineering.} Python integers are not constant-time, both parties run in one
+        process without a network or authentication, and the construction is not post-quantum.
+\end{itemize}
+
+\paragraph{What I learned.}
+Most of the bugs I found during development were in encoding details (parity, low-$s$, DER, an
+unreduced $x(R)$), not in the mathematics, and some of them only appear with probability $1/2$
+or less, so randomized and known-answer tests are both necessary. A test must also be able to
+fail: counting the executed branches and deliberately breaking the code showed that the tests
+check what they claim. Above all, a valid signature proves correctness and nothing more.
+
+\paragraph{Future work.}
+Natural next steps are partial verification for identifiable aborts in threshold Schnorr, a
+distributed key generation protocol, Shamir 2-of-3 sharing so that one device may be lost, the
+MACs of BeDOZa for active security, and dealer-free preprocessing from oblivious transfer.
+
+\clearpage
+\bibliographystyle{alpha}
+\bibliography{abbrev3,crypto,references}
+
+\clearpage
+\appendix
+
+\section{Contributions and Use of AI Tools}
+\label{sec:contributions}
+
+\textbf{AI tool:} Claude (Opus 5.5, medium to high effort) was used throughout the 
+project as an assistant:
+      \begin{itemize}[leftmargin=1.2em,itemsep=1pt]
+        \item to explain the background (modular arithmetic, elliptic curves, Schnorr, ECDSA,
+              BeDOZa) step by step;
+        \item for the code: I wrote the code piece by piece with its guidance. On request,
+              Claude corrected errors, tidied up the comments and formatting of the final 
+              version, and wrote the README;
+        \item for the report: Claude wrote an example report, which I used as a model.
+              In this report, I wrote the paragraphs myself, helped by the example plus the 
+              template material from the course. Claude then corrected their grammar 
+              and logic, to ensure the use of academic English.
+      \end{itemize}
+I checked the results by running the full test suite (\texttt{python tests/run\_all.py},
+7/7 passed) and by comparing the formulas in the report with the code.
+
+\section{Derivations of the Key-Recovery Formulas}
+\label{app:security}
+
+Throughout, $s_j$ denotes the raw opened value. From a public low-$s$ signature, $s_j$ is known
+only up to its sign, so the attacker tries both signs and keeps the candidate $d$ with
+$d \cdot G = P$.
+
+\paragraph{Single signer.}
+Schnorr: $s_j = k + e_j d$ with the same (already adjusted) $k$, so
+$d = (s_1 - s_2)(e_1 - e_2)^{-1}$.
+ECDSA: $s_j k = z_j + r d$ with the same $k$ and $r$, so $(s_1 - s_2) k = z_1 - z_2$. With unknown
+signs, $k = (z_1 - z_2)(s_1 \mp s_2)^{-1}$, and then $d = (s_1 k - z_1) r^{-1}$, which gives two
+candidates.
+
+\paragraph{Reused nonce share, threshold Schnorr.}
+$\PA$'s adjusted nonce share in session $j$ is $\gamma_j k_A$, where $\gamma_j = \pm 1$ is known to
+both parties from the parity of $R_j$, and $\PB$ receives $s_{A,j} = \gamma_j k_A + e_j d_A$.
+With $\gamma = \gamma_1 \gamma_2$, this gives $s_{A,1} - \gamma s_{A,2} = (e_1 - \gamma e_2) d_A$,
+hence $d_A = (s_{A,1} - \gamma s_{A,2})(e_1 - \gamma e_2)^{-1}$, which $\PB$ checks against $D_A$;
+then $d = d_A + d_B$. The implementation ignores $\gamma$ and simply tries both signs.
+
+\paragraph{Reused nonce share, threshold ECDSA (\cref{eq:delta}).}
+Here $k_j = k_A + k_{B,j}$ with no parity adjustment, so $\PB$ knows
+$\Delta = k_1 - k_2 = k_{B,1} - k_{B,2}$. From $k_j = (z_j + r_j d) s_j^{-1}$ we get
+$\Delta = z_1 s_1^{-1} - z_2 s_2^{-1} + d \, (r_1 s_1^{-1} - r_2 s_2^{-1})$, which gives
+\cref{eq:delta}. From public signatures, both signs are unknown, so there are four candidates.
+
+\paragraph{Reused mask (\cref{eq:mask}).}
+$\mu_j = k_j \beta$ gives $\lambda = \mu_1 \mu_2^{-1} = k_1 k_2^{-1}$, so
+$(z_1 + r_1 d) s_1^{-1} = \lambda (z_2 + r_2 d) s_2^{-1}$. Multiplying by $s_1 s_2$ gives
+$s_2 z_1 + s_2 r_1 d = \lambda s_1 z_2 + \lambda s_1 r_2 d$, hence
+$d \, (s_2 r_1 - \lambda s_1 r_2) = \lambda s_1 z_2 - s_2 z_1$. Changing the sign of both $s_1$ and
+$s_2$ leaves the formula unchanged, so only their relative sign matters, which gives two candidates.
+
+\paragraph{Reused triple.}
+Across two signatures, $T_1$ gives $\epsilon_1 = k_1 - a_1$ and $\epsilon_1' = k_2 - a_1$, so
+$\epsilon_1 - \epsilon_1' = \Delta$, and \cref{eq:delta} applies for both parties. Within one
+signature, $\epsilon_1 = k - a$ and $\epsilon_2 = k^{-1} - a$ give $\theta = k - k^{-1}$, so
+$k^2 - \theta k - 1 = 0$ with $\theta^2 + 4 = (k + k^{-1})^2$; the roots are $k$ and $-k^{-1}$,
+and $d = (s k - z) r^{-1}$ for the correct root. Key recovery in these two cases is not
+implemented: the tests only check the underlying leak (in \texttt{bedoza.py}) and that the
+signatures still verify. Implementing it would need a square root modulo $n$ (Tonelli--Shanks,
+since $n \equiv 1 \pmod 4$).
+
+\end{document}
